@@ -21,17 +21,16 @@
 <body data-view="home">
   <a class="skip-link" href="#main">Skip to content</a>
 
-  <!-- Brand mark (same drawing as favicon.svg): a pyrometer gauge on the heat ramp, needle in the red. -->
+  <!-- Brand mark (same drawing as favicon.svg): a flame holding a written procedure, last line missing. -->
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
     <defs>
-      <linearGradient id="tq-heat" x1="5" y1="0" x2="27" y2="0" gradientUnits="userSpaceOnUse">
-        <stop offset="0" stop-color="#EEAD45"/><stop offset=".5" stop-color="#EE7B3B"/><stop offset="1" stop-color="#E4553D"/>
+      <linearGradient id="tq-heat" x1="0" y1="0" x2="1" y2="1">
+        <stop stop-color="#ff9d3c"/><stop offset="1" stop-color="#d93a1a"/>
       </linearGradient>
-      <symbol id="tq-mark" viewBox="0 0 32 32">
-        <rect width="32" height="32" rx="7" fill="#182028" stroke="none"/>
-        <path d="M6.2 21.5a9.8 9.8 0 0 1 19.6 0" fill="none" stroke="url(#tq-heat)" stroke-width="4.6" stroke-linecap="round"/>
-        <path d="M16 21.5l5.6-6.6" fill="none" stroke="#EDF0F2" stroke-width="3" stroke-linecap="round"/>
-        <circle cx="16" cy="21.5" r="2.9" fill="#EDF0F2" stroke="none"/>
+      <symbol id="tq-mark" viewBox="0 0 512 512">
+        <rect width="512" height="512" rx="116" fill="url(#tq-heat)" stroke="none"/>
+        <path d="M268 74C284 150 390 196 390 312C390 390 330 440 256 440C182 440 122 390 122 314C122 256 152 222 178 186C184 216 196 232 214 238C210 180 226 116 268 74Z" fill="#fff" stroke="none"/>
+        <g stroke="none"><rect x="188" y="286" width="136" height="24" rx="12" fill="#e2501f"/><rect x="188" y="330" width="136" height="24" rx="12" fill="#e2501f"/><rect x="188" y="374" width="72" height="24" rx="12" fill="#e2501f" opacity=".4"/></g>
       </symbol>
     </defs>
   </svg>

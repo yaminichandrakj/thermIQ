@@ -5,6 +5,10 @@
 
 ---
 
+## task-071 | 2026-12-22 | DONE
+New brand icon (flame holding a written procedure) for the browser tab, home-screen icon and in-app logo: docs/favicon.svg, favicon-32.png, apple-touch-icon.png and the #tq-mark symbol in index.html.
+No other UI or API changes. Commit: (this one)
+
 ## task-070 | 2026-09-29 | DONE
 Made a 21.4 s 1080p intro video with /brag (brag-slim path): real app UI driven in headless Chromium, original synthesised score + SFX, poster baked as frame 0. Saved to media/thermiq-intro.mp4 (+ .jpg), linked from README.
 On-screen figures limited to documented ones (₹416.4 Cr / 19 topics NTPC v3, 58-node graph, 18 real boiler outages, CEA spec §9.1 text). Commit: (this branch)

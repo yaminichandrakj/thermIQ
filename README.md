@@ -3,7 +3,7 @@
 AI-powered knowledge platform for thermal power plants. Quantifies knowledge
 gaps as ₹ crore operational risk.
 
-Live: https://therm-iq.vercel.app (mirror: https://ghostunamused.github.io/thermIQ)
+Live: https://therm-iq.vercel.app (mirror: https://yaminichandrakj.github.io/thermIQ)
 
 [![ThermIQ intro video](media/thermiq-intro.jpg)](media/thermiq-intro.mp4)
 
@@ -22,7 +22,7 @@ Live: https://therm-iq.vercel.app (mirror: https://ghostunamused.github.io/therm
 ## Local setup (fresh clone)
 
 ```bash
-git clone https://github.com/GhostUnamused/thermIQ.git
+git clone https://github.com/yaminichandrakj/thermIQ.git
 cd thermIQ
 cp .env.example .env            # fill in keys (same values as the Vercel dashboard)
 npm install                     # deps for api/*.js

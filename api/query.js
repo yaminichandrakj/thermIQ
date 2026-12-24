@@ -3,16 +3,12 @@
  * POST /api/query   Body: { query: string, client?: string }
  *
  * LLM cascade (most capable → most available):
- *   1. gemini-2.5-flash      — agentic (function calling, 4 tools)
- *   2. gemini-2.0-flash      — agentic (function calling)
- *   3. gemini-2.0-flash-lite — agentic (function calling)
- *   4. OpenRouter            — non-agentic fallback; tries 3 free models in sequence,
- *                              injects context directly, uses correct system/user split
+ *   1. GEMINI_MODELS     — agentic (function calling, 4 tools), each key in turn
+ *   2. NVIDIA NIM        — non-agentic fallback, context injected directly
+ *   3. OPENROUTER_MODELS — non-agentic fallback, free models tried in sequence
  *
- * NOTE: on the Gemini free tier, only gemini-2.5-flash has any daily quota (20
- * req/day) — 2.0-flash and 2.0-flash-lite report quota limit 0 and always 429.
- * They're kept in the cascade as fast (sub-second) no-ops; OpenRouter is the
- * real fallback once the 2.5-flash daily quota is spent.
+ * Any failure of one model (quota, retired model, bad key, timeout) moves on to
+ * the next one; the request only fails when every provider has failed.
  *
  * Tools Gemini can call:
  *   search_knowledge_base  → Qdrant (CEA standards + NTPC plant docs)
@@ -46,12 +42,15 @@ function getFirebaseApp() {
 // GEMINI_API_KEY  = primary key   (env var, always set)
 // GEMINI_API_KEY2 = secondary key (optional; if set, doubles the daily free quota)
 // GEMINI_API_KEY3 = tertiary key  (optional; triples quota)
-// All three keys try gemini-2.5-flash first, then 2.0-flash, then 2.0-flash-lite.
+// Every key is tried on the first model before moving to the next model.
 // Having 3 keys gives ~60 quality responses/day on the free tier.
+// gemini-2.0-flash / -lite were shut down on 2026-06-01 and gemini-2.5-flash is
+// deprecated (since 2026-12-01 Google routes it to gemini-3.5-flash-lite).
+// See https://ai.google.dev/gemini-api/docs/deprecations before editing.
 const GEMINI_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.0-flash',
-  'gemini-2.0-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash-lite',
 ];
 
 function getGeminiKeys() {
@@ -63,16 +62,16 @@ function getGeminiKeys() {
   return keys.length ? keys : [process.env.GEMINI_API_KEY];
 }
 
-// OpenRouter free-tier cascade.
-// - llama-3.3-70b is strong (70B) but slow — bumped timeout to 18s to let it finish
-// - deepseek/deepseek-r1:free is a reasoning model, very good for analysis questions
-// - nemotron-nano-9b is the last resort (small but reliable)
-// gpt-oss-120b:free removed — that model doesn't exist on OR and always 404s
+// OpenRouter free-tier cascade. Free models get retired often (check
+// https://openrouter.ai/api/v1/models), so the last entry is OpenRouter's own
+// router, which picks whichever free model is currently available.
 const OPENROUTER_MODELS = [
-  'meta-llama/llama-3.3-70b-instruct:free',
-  'deepseek/deepseek-r1:free',
-  'nvidia/nemotron-nano-9b-v2:free',
+  'nvidia/nemotron-3.5-super-vl:free',
+  'google/gemma-4-31b-it:free',
+  'openrouter/free',
 ];
+
+const NIM_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
 
 // ─── System prompt (full — used by Gemini with function calling) ───────────────
 const SYSTEM_PROMPT = `You are ThermIQ, an expert AI analyst for thermal power plant operations in India.
@@ -344,8 +343,18 @@ async function toolGetOutageRecords({ equipment_tag }, db) {
 async function executeTool(fnCall, context) {
   const { name, args = {} } = fnCall;
   switch (name) {
-    case 'search_knowledge_base': return toolSearchKnowledgeBase(args, context.clientName);
-    case 'get_risk_registry':     return toolGetRiskRegistry(args, context.db);
+    case 'search_knowledge_base':
+      // A failed search must not sink the whole answer — the other tools catch too.
+      try {
+        return await toolSearchKnowledgeBase(args, context.clientName);
+      } catch (e) {
+        console.warn(`[query] knowledge base search failed: ${e.message}`);
+        return `Knowledge base search is unavailable right now (${e.message}).`;
+      }
+    // Queries are scoped to the active plant. The model isn't told which plant
+    // that is, so its own client_name guess ("ntpc") must not win over it.
+    case 'get_risk_registry':
+      return toolGetRiskRegistry(context.clientName ? { client_name: context.clientName } : args, context.db);
     case 'search_web':            return toolSearchWeb(args);
     case 'get_outage_records':    return toolGetOutageRecords(args, context.db);
     default:                      return `Unknown tool: ${name}`;
@@ -353,17 +362,12 @@ async function executeTool(fnCall, context) {
 }
 
 // ─── Agentic Gemini call (shared by all three Gemini models) ──────────────────
-function isThrottleError(err) {
-  const m = (err.message || '').toLowerCase();
-  return m.includes('429') || m.includes('quota') || m.includes('resource_exhausted') || m.includes('rate limit') || m.includes('too many requests')
-      || m.includes('503') || m.includes('service unavailable') || m.includes('high demand') || m.includes('overloaded')
-      || m.includes('empty answer') || m.includes('timed out');
-}
-
 // Vercel's hard 60s function cap means a worst-case cascade through 3 Gemini
 // models + 3 OpenRouter models must stay well under budget. Bound each Gemini
 // attempt so a slow/hung call can't eat the whole request on its own.
 const GEMINI_MODEL_TIMEOUT_MS = 10000;
+// Stop starting new Gemini attempts after this, so the fallbacks still get a turn.
+const GEMINI_CASCADE_BUDGET_MS = 15000;
 
 // Format frontend history ({ role: 'user'|'assistant', content }) for Gemini's
 // startChat history format ({ role: 'user'|'model', parts: [{ text }] }).
@@ -399,9 +403,7 @@ async function runGeminiAgentic(modelName, query, clientName, db, history = [], 
     history: geminiHistory,
   });
   const turn1 = await withTimeout(chat.sendMessage(query), GEMINI_MODEL_TIMEOUT_MS, modelName);
-  // Guard: safety blocks / malformed responses return no candidates. The
-  // "empty answer" phrasing matches isThrottleError() so the key/model cascade
-  // (and NIM/OpenRouter fallbacks) continue instead of crashing to a 500.
+  // Guard: safety blocks / malformed responses return no candidates.
   const parts1 = turn1?.response?.candidates?.[0]?.content?.parts;
   if (!parts1) throw new Error(`${modelName} returned an empty answer (no candidates — possibly safety-blocked)`);
   const calls  = parts1.filter(p => p.functionCall);
@@ -431,20 +433,13 @@ async function runGeminiAgentic(modelName, query, clientName, db, history = [], 
 
 // ─── Shared context builder (used by NIM and OpenRouter) ──────────────────────
 async function buildFallbackContext(query, clientName, db) {
-  const [embedding, registry] = await Promise.all([
-    embedQuery(query),
+  const [docContext, registry] = await Promise.all([
+    searchFallbackChunks(query, clientName).catch((e) => {
+      console.warn(`[fallback] knowledge base search failed: ${e.message}`);
+      return '(knowledge base search unavailable)';
+    }),
     toolGetRiskRegistry({ client_name: clientName || 'ntpc' }, db),
   ]);
-  const qdrant = new QdrantClient({ url: process.env.QDRANT_URL, apiKey: process.env.QDRANT_API_KEY, timeout: 8000 });
-  const [bm, cl] = await Promise.all([
-    withTimeout(qdrant.search('thermiq_chunks', { vector: embedding, filter: { must: [{ key: 'source_type', match: { value: 'benchmark' } }] }, limit: 3, with_payload: true }), DEFAULT_TIMEOUT_MS, 'qdrant benchmark'),
-    withTimeout(qdrant.search('thermiq_chunks', { vector: embedding, filter: { must: [{ key: 'source_type', match: { value: 'client'    } }] }, limit: 3, with_payload: true }), DEFAULT_TIMEOUT_MS, 'qdrant client'),
-  ]);
-  const docContext = [...bm, ...cl].map(h => {
-    const p   = h.payload || {};
-    const tag = p.source_type === 'benchmark' ? `[Benchmark: ${p.source_doc}]` : `[Client: ${p.source_doc}]`;
-    return `${tag} — ${p.section || ''}\n${(p.text || '').slice(0, 500)}`;
-  }).join('\n\n---\n\n');
   const userContent =
     `Question: ${query}\n\n` +
     `--- RISK REGISTRY (live data) ---\n${registry.slice(0, 2500)}\n\n` +
@@ -453,8 +448,23 @@ async function buildFallbackContext(query, clientName, db) {
   return userContent;
 }
 
+async function searchFallbackChunks(query, clientName) {
+  const embedding = await embedQuery(query);
+  const clientMust = [{ key: 'source_type', match: { value: 'client' } }];
+  if (clientName) clientMust.push({ key: 'client_name', match: { value: clientName } });
+  const qdrant = new QdrantClient({ url: process.env.QDRANT_URL, apiKey: process.env.QDRANT_API_KEY, timeout: 8000 });
+  const [bm, cl] = await Promise.all([
+    withTimeout(qdrant.search('thermiq_chunks', { vector: embedding, filter: { must: [{ key: 'source_type', match: { value: 'benchmark' } }] }, limit: 3, with_payload: true }), DEFAULT_TIMEOUT_MS, 'qdrant benchmark'),
+    withTimeout(qdrant.search('thermiq_chunks', { vector: embedding, filter: { must: clientMust }, limit: 3, with_payload: true }), DEFAULT_TIMEOUT_MS, 'qdrant client'),
+  ]);
+  return [...bm, ...cl].map(h => {
+    const p   = h.payload || {};
+    const tag = p.source_type === 'benchmark' ? `[Benchmark: ${p.source_doc}]` : `[Client: ${p.source_doc}]`;
+    return `${tag} — ${p.section || ''}\n${(p.text || '').slice(0, 500)}`;
+  }).join('\n\n---\n\n');
+}
+
 // ─── NVIDIA NIM fallback (non-agentic, OpenAI-compatible) ─────────────────────
-// meta/llama-3.3-70b-instruct via NIM — ~1000 free credits/month, high quality
 async function runNIMFallback(query, clientName, db, history = []) {
   if (!process.env.NIM_API_KEY) throw new Error('NIM_API_KEY not configured');
 
@@ -470,7 +480,7 @@ async function runNIMFallback(query, clientName, db, history = []) {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
-      model: 'meta/llama-3.3-70b-instruct',
+      model: NIM_MODEL,
       messages: [
         { role: 'system', content: FALLBACK_SYSTEM_PROMPT },
         ...( (history || []).slice(-6).map(m => ({
@@ -495,7 +505,7 @@ async function runNIMFallback(query, clientName, db, history = []) {
   const data = await r.json();
   const text = data?.choices?.[0]?.message?.content;
   if (!text) throw new Error('NIM returned empty content');
-  return { answer: text, model: 'meta/llama-3.3-70b-instruct (NIM)', toolsUsed: ['search_knowledge_base', 'get_risk_registry'] };
+  return { answer: text, model: `${NIM_MODEL} (NIM)`, toolsUsed: ['search_knowledge_base', 'get_risk_registry'] };
 }
 
 // ─── OpenRouter fallback (non-agentic, direct context injection) ───────────────
@@ -511,8 +521,8 @@ async function runOpenRouterFallback(query, clientName, db, history = []) {
   for (const orModel of OPENROUTER_MODELS) {
     try {
       const controller = new AbortController();
-      const orTimeout  = orModel.includes('llama') || orModel.includes('deepseek') ? 18000 : 8000;
-      const timeout    = setTimeout(() => controller.abort(), orTimeout); // longer timeout for big models (llama-70B, deepseek-r1 need 12-18s)
+      const orTimeout  = 15000;
+      const timeout    = setTimeout(() => controller.abort(), orTimeout);
 
       const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method:  'POST',
@@ -554,13 +564,13 @@ async function runOpenRouterFallback(query, clientName, db, history = []) {
       return { answer: text, model: orModel, toolsUsed: ['search_knowledge_base', 'get_risk_registry'] };
 
     } catch (e) {
-      const reason = e.name === 'AbortError' ? 'timed out (25s)' : e.message;
+      const reason = e.name === 'AbortError' ? 'timed out' : e.message;
       console.warn(`[fallback] ${orModel} → ${reason}`);
       // continue to next model
     }
   }
 
-  throw new Error('All fallback models exhausted — Gemini is throttled and no OpenRouter model responded');
+  throw new Error('Every AI provider failed to answer (Gemini, NVIDIA NIM and OpenRouter). Please try again in a few minutes');
 }
 
 // ─── Main handler ──────────────────────────────────────────────────────────────
@@ -580,11 +590,12 @@ module.exports = async (req, res) => {
 
     // ── Gemini cascade: model × key matrix ──────────────────────────────────
     // Try each model with each API key before giving up on Gemini entirely.
-    // Order: 2.5-flash/key1 → 2.5-flash/key2 → 2.5-flash/key3 → 2.0-flash/key1 → …
     // This maximises the chance of hitting a key that still has daily quota.
     const geminiKeys = getGeminiKeys();
+    const geminiStart = Date.now();
     for (const geminiModel of GEMINI_MODELS) {
       for (const apiKey of geminiKeys) {
+        if (Date.now() - geminiStart > GEMINI_CASCADE_BUDGET_MS) break;
         try {
           const result = await runGeminiAgentic(geminiModel, query, client, db, history, apiKey);
           return res.status(200).json({
@@ -593,16 +604,16 @@ module.exports = async (req, res) => {
             model_used: result.model,
           });
         } catch (err) {
-          if (!isThrottleError(err)) throw err; // real error — stop trying Gemini
-          console.warn(`[query] ${geminiModel} key …${apiKey.slice(-4)} throttled (${err.message})`);
+          // Never rethrow: a retired model (404) or a bad key must not stop the
+          // cascade before the remaining models and fallbacks have been tried.
+          console.warn(`[query] ${geminiModel} failed (${err.message})`);
           await new Promise(r => setTimeout(r, 200));
         }
       }
     }
 
     // ── NIM fallback (Gemini quota exhausted) ────────────────────────────────
-    // meta/llama-3.3-70b-instruct via NVIDIA NIM — high quality, ~1000 free credits/month
-    console.log('[query] All Gemini models throttled — trying NIM (llama-3.3-70b)');
+    console.log('[query] All Gemini models failed — trying NIM');
     try {
       const nimResult = await runNIMFallback(query, client, db, history);
       return res.status(200).json({

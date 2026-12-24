@@ -82,6 +82,15 @@ async function initPlantSelector() {
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
 
+// GET JSON from our API and throw on an error status. The API answers failures
+// with { error }, which otherwise reads as "no data" (an empty plant).
+async function getJson(url, options) {
+  const res = await fetch(url, options);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Server error ${res.status}`);
+  return data;
+}
+
 function escapeHtml(str) {
   const div = document.createElement('div');
   div.textContent = str == null ? '' : String(str);
@@ -742,7 +751,7 @@ function initQueryCopilot() {
   // ── Submit query ──
   // Accepts an optional override string so suggestion chips, follow-up chips,
   // and quick actions can send without touching the textarea.
-  async function submit(overrideQuery) {
+  async function submit(overrideQuery, { regenerateCount = 0, editCount = 0 } = {}) {
     const fromInput = typeof overrideQuery !== 'string';
     const query = (fromInput ? inputEl.value : overrideQuery).trim();
     if (!query || sendBtn.disabled) return;
@@ -759,7 +768,7 @@ function initQueryCopilot() {
     if (!chat) { sendBtn.disabled = false; return; }
 
     // Add user message
-    chat.messages.push({ role: 'user', content: query, ts: Date.now() });
+    chat.messages.push({ role: 'user', content: query, ts: Date.now(), editCount });
 
     // Auto-title from first user message
     if (chat.title === 'New Chat') {
@@ -832,6 +841,7 @@ function initQueryCopilot() {
       chat.messages.push({
         role: 'assistant',
         content: answerData.answer,
+        regenerateCount,
         sources: answerData.sources || [],
         model_used: answerData.model_used || 'gemini-2.5-flash',
         ts: Date.now(),
@@ -983,6 +993,9 @@ function initQueryCopilot() {
       // Regenerate response
       const regenBtn = e.target.closest('[data-regen-idx]');
       if (regenBtn) {
+        // submit() ignores calls while an answer is pending — bail out before
+        // removing anything, or the exchange would just disappear.
+        if (sendBtn.disabled) return;
         const idx = parseInt(regenBtn.dataset.regenIdx, 10);
         const chat = getActiveChat(store);
         if (!chat || !chat.messages[idx] || chat.messages[idx].role !== 'assistant') return;
@@ -991,21 +1004,21 @@ function initQueryCopilot() {
         const userMsg = chat.messages[idx - 1];
         if (!userMsg || userMsg.role !== 'user') return;
         
-        chat.messages[idx - 1].regenerateCount = (chat.messages[idx - 1].regenerateCount || 0) + 1;
-        
+        const regenerateCount = (chat.messages[idx].regenerateCount || 0) + 1;
+
         // Remove this AI message
         chat.messages = chat.messages.slice(0, idx);
         
         // Trigger submit again with the user's original query
-        inputEl.value = userMsg.content;
         chat.messages.pop(); // Remove it so submit() adds it fresh
-        submit();
+        submit(userMsg.content, { regenerateCount, editCount: userMsg.editCount });
         return;
       }
 
       // Rerun edited message
       const rerunBtn = e.target.closest('[data-rerun-idx]');
       if (rerunBtn) {
+        if (sendBtn.disabled) return; // an answer is still pending
         const idx = parseInt(rerunBtn.dataset.rerunIdx, 10);
         const ta = document.getElementById(`edit-ta-${idx}`);
         const newContent = ta ? ta.value.trim() : '';
@@ -1027,6 +1040,7 @@ function initQueryCopilot() {
         // Re-query
         const typing = addTypingIndicator();
         sendBtn.disabled = true;
+        currentAbort = new AbortController(); // lets the Stop button work here too
 
         const client = getActiveClient();
         const history = chat.messages.slice(0, idx).slice(-6).map(m => ({
@@ -1034,7 +1048,7 @@ function initQueryCopilot() {
         }));
 
         try {
-          const data = await callAPI(newContent, history, client);
+          const data = await callAPI(newContent, history, client, currentAbort.signal);
           chat.messages.push({
             role: 'assistant',
             content: data.answer,
@@ -1045,11 +1059,12 @@ function initQueryCopilot() {
         } catch (err) {
           chat.messages.push({
             role: 'assistant',
-            content: `**Error:** ${err.message}`,
+            content: err.name === 'AbortError' ? '_Generation stopped._' : `**Error:** ${err.message}`,
             sources: [],
             ts: Date.now(),
           });
         } finally {
+          currentAbort = null;
           chat.updatedAt = Date.now();
           if (typing) {
             if (typing._typingInterval) clearInterval(typing._typingInterval);
@@ -1156,9 +1171,8 @@ async function loadCeaOutages(outagesBody) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 12000); // 12s timeout
     try {
-      const response = await fetch(`${BACKEND}/api/cea_outage`, { signal: controller.signal });
+      const data = await getJson(`${BACKEND}/api/cea_outage`, { signal: controller.signal });
       clearTimeout(timeout);
-      const data = await response.json();
       const outages = data.outages || [];
       _ceaOutagesCache = outages;
 
@@ -1503,8 +1517,7 @@ async function initDashboard() {
 
   if (gapsBody) {
     try {
-      const gapRes = await fetch(`${BACKEND}/api/gap_analysis?client_name=${encodeURIComponent(getActiveClient())}`);
-      const gapData = await gapRes.json();
+      const gapData = await getJson(`${BACKEND}/api/gap_analysis?client_name=${encodeURIComponent(getActiveClient())}`);
       const gaps = gapData.gaps || [];
 
       if (gaps.length === 0) {
@@ -2151,7 +2164,11 @@ function scheduleDocsPoll() {
   }, 10000);
 }
 
+// Overlapping loads (Refresh clicked twice, the job re-poll) would each append
+// their own copy of the gap cards, so only the newest load may render.
+let _docsLoadId = 0;
 async function loadDocuments() {
+  const loadId = ++_docsLoadId;
   const bGrid = document.getElementById('benchmark-docs-grid');
   const cGrid = document.getElementById('client-docs-grid');
   if (!bGrid && !cGrid) return;
@@ -2196,8 +2213,8 @@ async function loadDocuments() {
   }
 
   try {
-    const res  = await fetch(`${BACKEND}/api/list_documents`);
-    const data = await res.json();
+    const data = await getJson(`${BACKEND}/api/list_documents`);
+    if (loadId !== _docsLoadId) return;
     const docs = data.documents || [];
 
     // Everything is scoped to the active plant profile (header selector).
@@ -2271,6 +2288,7 @@ async function loadDocuments() {
       scheduleDocsPoll();
     }
   } catch (err) {
+    if (loadId !== _docsLoadId) return;
     const msg = `<div class="doc-skeleton">Failed to load: ${escapeHtml(err.message)}</div>`;
     if (bGrid) bGrid.innerHTML = msg;
     if (cGrid) cGrid.innerHTML = msg;
@@ -2285,8 +2303,8 @@ async function loadDocuments() {
   // no delete button — there's nothing to preview or delete).
   if (cGrid) {
     try {
-      const gapRes = await fetch(`${BACKEND}/api/gap_analysis?client_name=${encodeURIComponent(active)}`);
-      const gapData = await gapRes.json();
+      const gapData = await getJson(`${BACKEND}/api/gap_analysis?client_name=${encodeURIComponent(active)}`);
+      if (loadId !== _docsLoadId) return;
       const missingTopics = (gapData.gaps || []).filter((g) => g.coverage_status === 'gap');
       if (missingTopics.length) {
         cGrid.insertAdjacentHTML('beforeend', missingTopics.map((g) => `
@@ -2560,7 +2578,7 @@ let _graphGapIndexPromise = null; // cached fetch of graph_query?type=gaps
 function loadGraphGapIndex() {
   if (!_graphGapIndexPromise) {
     _graphGapIndexPromise = fetch(`${BACKEND}/api/graph_query?type=gaps`)
-      .then((r) => (r.ok ? r.json() : { gaps: [] }))
+      .then((r) => { if (!r.ok) throw new Error(`graph gaps ${r.status}`); return r.json(); })
       .then((d) => d.gaps || [])
       .catch(() => { _graphGapIndexPromise = null; return []; });
   }
@@ -2815,11 +2833,10 @@ async function downloadExcelReport(btn) {
   btn.disabled = true;
   btn.textContent = 'Building…';
   try {
-    const [ExcelJS, resp] = await Promise.all([
+    const [ExcelJS, data] = await Promise.all([
       loadExcelJS_(),
-      fetch(`${BACKEND}/api/gap_analysis?client_name=${encodeURIComponent(client)}`),
+      getJson(`${BACKEND}/api/gap_analysis?client_name=${encodeURIComponent(client)}`),
     ]);
-    const data = await resp.json();
     const gaps = data.gaps || [];
     if (!gaps.length) throw new Error('No gap data for this plant yet');
 
@@ -2933,8 +2950,7 @@ async function loadShellTicker() {
   set('home-plant', plantDisplayName(client));
 
   try {
-    const r = await fetch(`${BACKEND}/api/gap_analysis?client_name=${encodeURIComponent(client)}`);
-    const d = await r.json();
+    const d = await getJson(`${BACKEND}/api/gap_analysis?client_name=${encodeURIComponent(client)}`);
     const gaps = d.gaps || [];
     const sum = summarizeGaps(gaps);
     set('ticker-risk', gaps.length ? formatCr(sum.totalRisk) : '—');
@@ -3207,7 +3223,10 @@ function initDemoTour() {
   const forced = new URLSearchParams(location.search).get('demo') === '1';
   let done = false;
   try { done = !!localStorage.getItem(TOUR_KEY); } catch (_) {}
-  if (forced || !done) setTimeout(startTour, 900); // let the shell ticker/tiles paint first
+  // Let the shell ticker/tiles paint first. The tour opens on Overview, so it
+  // must not auto-start over a deep link (#/graph?focus=…) someone was sent.
+  const autoStart = () => { if (forced || document.body.dataset.view === 'home') startTour(); };
+  if (forced || !done) setTimeout(autoStart, 900);
 }
 
 function initShell() {
@@ -3242,12 +3261,10 @@ async function generateRiskReport() {
   if (btn) { btn.disabled = true; btn.textContent = 'Building report…'; }
 
   try {
-    const [gapRes, docRes] = await Promise.all([
-      fetch(`${BACKEND}/api/gap_analysis?client_name=${encodeURIComponent(client)}`),
-      fetch(`${BACKEND}/api/list_documents`),
+    const [gapData, docData] = await Promise.all([
+      getJson(`${BACKEND}/api/gap_analysis?client_name=${encodeURIComponent(client)}`),
+      getJson(`${BACKEND}/api/list_documents`),
     ]);
-    const gapData = await gapRes.json();
-    const docData = await docRes.json();
     const gaps = gapData.gaps || [];
     if (!gaps.length) throw new Error('No gap analysis data for this plant yet.');
 

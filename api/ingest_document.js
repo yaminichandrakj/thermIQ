@@ -274,7 +274,7 @@ module.exports = async (req, res) => {
       try {
         const storedName = `${docSlug}_${Date.now()}.${ext}`;
         const ghRes = await fetch(
-          `https://api.github.com/repos/GhostUnamused/thermIQ/contents/docs/uploads/${storedName}`,
+          `https://api.github.com/repos/yaminichandrakj/thermIQ/contents/docs/uploads/${storedName}`,
           {
             method: 'PUT',
             headers: {

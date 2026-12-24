@@ -21,7 +21,9 @@ const { initializeApp, getApps, getApp, cert } = require('firebase-admin/app');
 const { getFirestore } = require('firebase-admin/firestore');
 const setCors = require('./_cors');
 
-const GITHUB_OWNER = 'GhostUnamused';
+// Must be the current owner: GitHub answers a POST to a renamed owner with a 301,
+// which fetch() follows as a GET, so the dispatch never happens.
+const GITHUB_OWNER = 'yaminichandrakj';
 const GITHUB_REPO = 'thermIQ';
 const WORKFLOW_FILE = 'gap-scan.yml';
 const STALE_JOB_MS = 5 * 60 * 1000; // 5 minutes

@@ -8,9 +8,9 @@ Formula: `risk_score_cr = criticality_score × consequence_cr × exposure_score`
 **Builder:** YC (IIM Amritsar IPM student, no coding background — Claude is the dev partner)
 
 **Live URLs:**
-- Frontend (GitHub Pages mirror): https://ghostunamused.github.io/thermIQ
+- Frontend (GitHub Pages mirror): https://yaminichandrakj.github.io/thermIQ
 - Frontend + Backend (Vercel, primary): https://therm-iq.vercel.app
-- GitHub: https://github.com/GhostUnamused/thermIQ
+- GitHub: https://github.com/yaminichandrakj/thermIQ
 
 > **Netlify is dead.** The Netlify team was deleted 2026-06-27; `thermiq-674.netlify.app` 404s permanently. Vercel (`api/*.js`) is the sole live backend. Do not edit a `netlify/functions/` directory expecting it to deploy — it no longer exists in this repo.
 

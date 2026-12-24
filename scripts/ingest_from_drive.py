@@ -111,10 +111,18 @@ def delete_document_everywhere(db, doc_snap):
     data = doc_snap.to_dict()
     doc_name = data.get("doc_name", "")
     chunks = data.get("chunks_indexed", 0)
+    owner = (data.get("client_name") or "").strip().lower()
+    if not owner:
+        raise RuntimeError(f"Refusing to delete '{doc_name}': no plant recorded on the document.")
     client = QdrantClient(url=os.environ["QDRANT_URL"], api_key=os.environ["QDRANT_API_KEY"], timeout=120)
     client.delete(
         collection_name="thermiq_chunks",
-        points_selector={"filter": {"must": [{"key": "source_doc", "match": {"value": doc_name}}]}},
+        # Names repeat across plants and benchmarks — always scope to the owner.
+        points_selector={"filter": {"must": [
+            {"key": "source_doc", "match": {"value": doc_name}},
+            {"key": "source_type", "match": {"value": "client"}},
+            {"key": "client_name", "match": {"value": owner}},
+        ]}},
     )
     doc_snap.reference.delete()
     db.collection("system_meta").document("config").set(

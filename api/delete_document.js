@@ -56,7 +56,7 @@ module.exports = async (req, res) => {
       return res.status(404).json({ error: `Document '${doc_id}' not found in documents collection` });
     }
 
-    const { doc_name, chunks_indexed = 0, source_type } = docSnap.data();
+    const { doc_name, chunks_indexed = 0, source_type, client_name, client } = docSnap.data();
 
     // Benchmark documents are the fixed yardstick — not user-deletable.
     // Deleting them would silently change the assessment baseline for every plant.
@@ -66,7 +66,13 @@ module.exports = async (req, res) => {
       });
     }
 
-    // 1 — Delete all Qdrant points for this document
+    // 1 — Delete all Qdrant points for this document. Names are not unique across
+    // plants (or against the CEA benchmarks), so the filter must be scoped to the
+    // owning plant — name alone would wipe other plants' chunks too.
+    const owner = (client_name || client || '').trim().toLowerCase();
+    if (!owner) {
+      return res.status(409).json({ error: `Document "${doc_name}" has no plant recorded, so its chunks cannot be identified safely. Nothing was deleted.` });
+    }
     const qdrant = new QdrantClient({
       url:    process.env.QDRANT_URL,
       apiKey: process.env.QDRANT_API_KEY,
@@ -74,7 +80,11 @@ module.exports = async (req, res) => {
 
     await qdrant.delete(COLLECTION_NAME, {
       filter: {
-        must: [{ key: 'source_doc', match: { value: doc_name } }],
+        must: [
+          { key: 'source_doc',  match: { value: doc_name } },
+          { key: 'source_type', match: { value: 'client' } },
+          { key: 'client_name', match: { value: owner } },
+        ],
       },
     });
 
